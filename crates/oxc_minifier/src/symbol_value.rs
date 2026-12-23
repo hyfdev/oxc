@@ -1,5 +1,6 @@
-use oxc_ecmascript::constant_evaluation::ConstantValue;
-use oxc_syntax::reference::ReferenceFlags;
+use oxc_ecmascript::constant_evaluation::{ConstantValue, ValueType};
+use oxc_str::Ident;
+use oxc_syntax::{reference::ReferenceFlags, symbol::SymbolId};
 
 use crate::peephole::PeepholeOptimizations;
 
@@ -142,6 +143,7 @@ impl ReferenceCounts {
 #[derive(Debug, Clone, Copy)]
 pub enum ValueOrigin {
     Other,
+    InitializedLocal,
     /// IIFE arguments stay at the call site, so their constants guide folding but are not inlined.
     IifeArgument,
     /// A bare `let` (including a removable `= undefined`) with no earlier
@@ -156,12 +158,16 @@ pub enum ValueOrigin {
 }
 
 #[derive(Debug)]
+pub enum InitializedValue<'a> {
+    Constant(ConstantValue<'a>),
+    LocalAlias(Ident<'a>, SymbolId),
+    StablePrimitive(ValueType),
+}
+
+#[derive(Debug)]
 pub struct SymbolValue<'a> {
     pub origin: ValueOrigin,
-
-    /// Initialized constant value evaluated from expressions.
-    /// `None` when the value is not a constant evaluated value.
-    pub initialized_constant: Option<ConstantValue<'a>>,
+    pub initialized_value: Option<InitializedValue<'a>>,
 
     /// The `initialized_constant` originates from the implicit `undefined` of
     /// a declaration with no initializer, possibly through direct aliases.
@@ -198,7 +204,21 @@ pub struct SymbolValue<'a> {
     pub boolean_falsy: bool,
 }
 
-impl SymbolValue<'_> {
+impl<'a> SymbolValue<'a> {
+    pub fn stable_primitive_type(&self) -> Option<ValueType> {
+        match self.initialized_value {
+            Some(InitializedValue::StablePrimitive(ty)) => Some(ty),
+            _ => None,
+        }
+    }
+
+    pub fn initialized_constant(&self) -> Option<&ConstantValue<'a>> {
+        match &self.initialized_value {
+            Some(InitializedValue::Constant(value)) => Some(value),
+            _ => None,
+        }
+    }
+
     /// Constants with one read can always be inlined without duplication:
     /// `const value = "a long string"; use(value)` -> `use("a long string")`.
     ///
@@ -206,30 +226,82 @@ impl SymbolValue<'_> {
     /// booleans, `null`, and `undefined` can be inlined. Bindings with writes or an
     /// implicit `undefined` cannot be inlined.
     ///
+    /// A declaration that stays in the output whatever its references, such as
+    /// a module export or a Script global, gets no such exemption: every inlined
+    /// copy, even of a single read, duplicates the constant. `retained_name_len`
+    /// is then `Some` with the length the name is expected to print with, and
+    /// beyond the cheap constants above, a constant is inlined only when it
+    /// prints no longer than that name.
+    ///
     /// Inspired by [esbuild's constant inliner][esbuild] and [SWC's variable inliner][swc].
     ///
     /// [esbuild]: https://github.com/evanw/esbuild/blob/f6058f8364fe7ab91ca57a83e02577ed74c9cae4/internal/js_ast/js_ast.go#L1650-L1685
     /// [swc]: https://github.com/swc-project/swc/blob/6c778430811853d4feee2ab3af1473669deb7b2a/crates/swc_ecma_minifier/src/compress/optimize/inline.rs#L277-L295
-    pub fn can_inline_initialized_constant(&self, references: ReferenceCounts) -> bool {
+    pub fn can_inline_initialized_constant(
+        &self,
+        references: ReferenceCounts,
+        retained_name_len: Option<usize>,
+    ) -> bool {
         if matches!(self.origin, ValueOrigin::IifeArgument)
             || references.has_writes()
             || self.implicit_undefined
         {
             return false;
         }
-        let Some(constant) = &self.initialized_constant else { return false };
-        Self::can_inline_constant(constant, references)
+        let Some(constant) = self.initialized_constant() else { return false };
+        Self::can_inline_constant(constant, references, retained_name_len)
     }
 
-    pub fn can_inline_constant(constant: &ConstantValue<'_>, references: ReferenceCounts) -> bool {
-        references.has_single_read()
-            || match constant {
-                ConstantValue::Number(value) => Self::can_inline_number(*value, references),
-                ConstantValue::BigInt(_) => false,
-                // A lone surrogate is 3 bytes but prints as a 6-character escape.
-                ConstantValue::String(s) => s.as_str().is_some_and(|s| s.len() <= 3),
-                ConstantValue::Boolean(_) | ConstantValue::Undefined | ConstantValue::Null => true,
+    pub fn can_inline_constant(
+        constant: &ConstantValue<'_>,
+        references: ReferenceCounts,
+        retained_name_len: Option<usize>,
+    ) -> bool {
+        if retained_name_len.is_none() && references.has_single_read() {
+            return true;
+        }
+        let cheap = match constant {
+            ConstantValue::Number(value) => Self::can_inline_number(*value, references),
+            ConstantValue::BigInt(_) => false,
+            // A lone surrogate is 3 bytes but prints as a 6-character escape.
+            ConstantValue::String(s) => s.as_str().is_some_and(|s| s.len() <= 3),
+            ConstantValue::Boolean(_) | ConstantValue::Undefined | ConstantValue::Null => true,
+        };
+        match retained_name_len {
+            None => cheap,
+            // The declaration is retained, so the value has to be no longer
+            // than the name at every read. The cheap-constant exception is only
+            // valid when the declaration can be removed.
+            Some(name_len) => {
+                Self::printed_len_upper_bound(constant).is_some_and(|len| len <= name_len)
             }
+        }
+    }
+
+    /// An upper bound of the printed length of a number or a string. `None`
+    /// for anything else.
+    fn printed_len_upper_bound(constant: &ConstantValue<'_>) -> Option<usize> {
+        match constant {
+            ConstantValue::Number(value) if value.is_nan() => Some(3),
+            ConstantValue::Number(value) if value.is_infinite() => Some(6),
+            ConstantValue::Number(value) => {
+                PeepholeOptimizations::number_literal_source_len(*value)
+            }
+            ConstantValue::String(s) => {
+                let chars = s.as_str()?.chars().map(|c| match c {
+                    '\\' | '\'' | '"' | '`' | '$' => 2,
+                    ' '..='~' => 1,
+                    // `\uXXXX` for each UTF-16 code unit at most.
+                    _ => 6 * c.len_utf16(),
+                });
+                Some(2 + chars.sum::<usize>())
+            }
+            // Minified codegen prints these as `!0`, `!1`, `null`, and `void 0`.
+            ConstantValue::Boolean(_) => Some(2),
+            ConstantValue::Null => Some(4),
+            ConstantValue::Undefined => Some(6),
+            ConstantValue::BigInt(_) => None,
+        }
     }
 
     /// Keep inlining short numbers even with many reads: names can be longer

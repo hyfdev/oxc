@@ -194,6 +194,7 @@ impl<'a> PeepholeOptimizations {
         }
         debug_assert!(seq.expressions[write..].iter().all(|expr| {
             matches!(expr, Expression::Identifier(_))
+                || matches!(expr, Expression::SequenceExpression(seq) if seq.expressions.is_empty())
                 || AssignmentValue::from_expression(expr, ctx).is_some()
         }));
         seq.expressions.truncate(write);
@@ -241,18 +242,21 @@ impl<'a> PeepholeOptimizations {
         ctx: &mut TraverseCtx<'a>,
     ) -> bool {
         let target = match prev {
-            Expression::UpdateExpression(update) => &update.argument,
-            Expression::AssignmentExpression(assign) => {
-                let Some(target) = assign.left.as_simple_assignment_target() else { return false };
-                while let Expression::SequenceExpression(seq) = next {
-                    let Some(first) = seq.expressions.first_mut() else { return false };
-                    next = first;
-                }
-                target
+            Expression::SequenceExpression(_) => {
+                return Self::collapse_trailing_assignment(prev, next, ctx);
             }
-            _ => return false,
+            Expression::UpdateExpression(update) => Some(&update.argument),
+            Expression::AssignmentExpression(assign) => assign.left.as_simple_assignment_target(),
+            _ => None,
         };
-        let Some(symbol_id) = Self::collapsible_local_target(target, ctx) else { return false };
+        let Some(symbol_id) = target.and_then(|target| Self::collapsible_local_target(target, ctx))
+        else {
+            return false;
+        };
+        while let Expression::SequenceExpression(seq) = next {
+            let Some(first) = seq.expressions.first_mut() else { return false };
+            next = first;
+        }
         let can_forward = matches!(&*prev, Expression::AssignmentExpression(assign)
             if Self::can_elide_local_read(assign, symbol_id, ctx));
         let slot = if let (
@@ -374,7 +378,7 @@ impl<'a> PeepholeOptimizations {
         Self::collapsible_local(target, ctx)
     }
 
-    fn collapsible_local(
+    pub(super) fn collapsible_local(
         ident: &IdentifierReference<'a>,
         ctx: &TraverseCtx<'a>,
     ) -> Option<SymbolId> {

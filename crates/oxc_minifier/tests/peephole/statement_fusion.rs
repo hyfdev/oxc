@@ -39,7 +39,7 @@ fn keep_single_use_call_for_block_inlining() {
     test_smallest(
         "function init(ctor) { if (!ctor) throw error(); register(ctor) }
          export function make() { init(Ctor); function Ctor() {} use(Ctor); return Ctor }",
-        "export function make() { { let ctor = Ctor; if (!ctor) throw error(); register(ctor) }
+        "export function make() { if (!Ctor) throw error(); register(Ctor);
          function Ctor() {} return use(Ctor), Ctor }",
     );
 }
@@ -144,7 +144,7 @@ fn fuse_into_block() {
 
 #[test]
 fn fuse_into_switch_cases() {
-    test("switch (_) { case _: a; return b }", "switch (_) { case _: return a, b }");
+    test("switch (_) { case _: a; return b }", "if (_ === _) return a, b;");
 }
 
 #[test]
@@ -276,6 +276,15 @@ fn collapse_assignment_during_fusion() {
 #[test]
 fn collapse_assignment_in_sequence() {
     test("function f(a) { return a = g(), a }", "function f(a) { return a = g() }");
+    test("function f(a) { return (g(), a += h()), a }", "function f(a) { return g(), a += h() }");
+    test(
+        "function f(a) { return (g(), (h(), a = i())), a > 0 }",
+        "function f(a) { return g(), h(), (a = i()) > 0 }",
+    );
+    test_smallest(
+        "export function f(a, flag) { g(); append(); return a; function append() { if (flag) a += 1; a += h() } }",
+        "export function f(a, flag) { return g(), flag && (a += 1), a += h() }",
+    );
     test("function f(a) { return a = g(), !a }", "function f(a) { return !(a = g()) }");
     test("function f(a) { return a = g(), a && h() }", "function f(a) { return (a = g()) && h() }");
     test(
@@ -786,6 +795,10 @@ fn collapse_update_into_following_read() {
     test("function f(a) { return a--, a ? g() : h() }", "function f(a) { return --a ? g() : h() }");
     test("function f(a) { return a--, a && g() }", "function f(a) { return --a && g() }");
     test("function f(a) { a--; if (a === 0) g() }", "function f(a) { --a === 0 && g() }");
+    test(
+        "function f(n) { n++; if (n > 1) { a(); return n; } b(); return n; }",
+        "function f(n) { return ++n > 1 ? a() : b(), n }",
+    );
     test(
         "function f(a) { return g(), a--, a === 0 && h(), k() }",
         "function f(a) { return g(), --a === 0 && h(), k() }",

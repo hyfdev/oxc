@@ -118,6 +118,10 @@ fn test_inline_function_declaration_preserves_annex_b_aliases() {
             "function main(x) { function f() { return 1; } l: for (; x;) { try { function f() { return 2; } } catch {} for (; x;) break l; } r.f = f; } main(1);",
             "(function(x) { function f() { return 1; } l: for (; x;) { try { function f() { return 2; } } catch {} for (; x;) break l; } r.f = f; })(1);",
         ),
+        (
+            "function main(x) { function f() { return 1; } switch (x) { case 1: function f() { return 2; } break; default: g(); } r.f = f; } main(1);",
+            "(function(x) { function f() { return 1; } switch (x) { case 1: function f() { return 2; } break; default: g(); } r.f = f; })(1);",
+        ),
         // A direct eval outside the block can read the hoisted var binding.
         (
             "function main() { { function f() { return 1; } r.f = f; } return eval('typeof f'); } main();",
@@ -135,6 +139,16 @@ fn test_inline_function_declaration_preserves_annex_b_aliases() {
             test_options_source_type(source, cjs_expected, SourceType::cjs(), &options);
         }
     }
+}
+
+#[test]
+fn annex_b_in_nested_function_does_not_block_outer_inlining() {
+    test_options_source_type(
+        "function main(x) { function f() { return 1; } sink(function() { if (x) { function f() { return 2; } } r.g = f; }); r.f = f; } main(1);",
+        "(function(x) { sink(function() { if (x) { function f() { return 2; } } r.g = f; }), r.f = function() { return 1; }; })(1);",
+        SourceType::cjs(),
+        &CompressOptions::smallest(),
+    );
 }
 
 #[test]
@@ -260,6 +274,10 @@ fn keep_names_and_annotations() {
         ..CompressOptions::smallest()
     };
     test_same_options("var helper = function() { return value }; run = () => helper()", &keep_fn);
+    test_same_options(
+        "const helper = () => value; export function run() { return helper() }",
+        &keep_fn,
+    );
     test_same_options(
         "export function outer(value) {
             function get() { return value(); }
@@ -425,13 +443,21 @@ fn block_placement_boundaries() {
 
 #[test]
 fn nested_direct_calls() {
+    test_options_with_iterations(
+        "export function run(x) { return outer(x); }
+        function outer(x) { return inner(x); }
+        function inner(x) { return read(x); }",
+        "export function run(x) { return read(x); }",
+        4,
+        &CompressOptions::smallest(),
+    );
     test_smallest(
         "function helper(x) { return transform(x) + 1; } export function run(items) { return items.map(item => helper(item)); }",
         "export function run(items) { return items.map(item => function(x) { return transform(x) + 1; }(item)); }",
     );
     test_smallest(
         "function f(x) { return g(x); } export function outer(a) { return f(a); }",
-        "export function outer(a) { return function(x) { return g(x); }(a); }",
+        "export function outer(a) { return g(a); }",
     );
     test_smallest(
         "function f(t) { return normalize(t); } export function run(t) { if (!t) return; var item = f(t); use(item, item.a); }",
@@ -451,7 +477,7 @@ fn nested_direct_calls() {
     );
     test_smallest(
         "function a(x) { return b(x); } function b(x) { return a(x); } export function run(x) { return a(x); }",
-        "function a(x) { return function(x) { return a(x); }(x); } export function run(x) { return a(x); }",
+        "function a(x) { return a(x); } export function run(x) { return a(x); }",
     );
     test_smallest(
         "function f() { return g(); } function h() { return k(); } export const run = () => use(f(), h);",
@@ -518,6 +544,58 @@ fn nested_calls_to_function_initializers() {
 }
 
 #[test]
+fn single_use_arrow_initializers() {
+    test_smallest(
+        r#"const totalAmount = records => records.reduce((sum, r) => sum + r.amount, 0);
+           const formatDate = value => value.slice(5).replace("-", "/");
+           export function render(records, date) {
+               return totalAmount(records) + " on " + formatDate(date);
+           }"#,
+        r#"export function render(records, date) {
+               return records.reduce((sum, r) => sum + r.amount, 0) + " on " + date.slice(5).replace("-", "/");
+           }"#,
+    );
+    test_smallest(
+        "const first = () => a(), keep = b(), last = () => c();
+         export function run() { return last() + keep + first(); }",
+        "const keep = b(); export function run() { return c() + keep + a(); }",
+    );
+    test_smallest(
+        "let read = x => { return x.value }; export const run = y => read(y)",
+        "export const run = y => y.value",
+    );
+    test_smallest("var read = () => value; run = () => read()", "run = () => value");
+    test_smallest("const read = () => value; setup(); use(read())", "setup(), use(value)");
+    test_smallest(
+        "const twice = x => x + x; export function run() { return twice(next()); }",
+        "export function run() { return (x => x + x)(next()); }",
+    );
+}
+
+#[test]
+fn single_use_arrow_boundaries() {
+    for source in [
+        "var read = () => value; export function run() { return read(); }",
+        "run(); var read = () => value; export function run() { return read(); }",
+        "run = () => read(); var read = () => value",
+        "let read = () => value; export function run() { return read = other, read(); }",
+        "const read = () => value; export function run(value) { return read(); }",
+        "const read = () => value; export function run() { return read() + read(); }",
+        "const read = () => value; export function run() { return read; }",
+        "export const read = () => value; export function run() { return read(); }",
+        "export function outer() { let read = () => this.x; return function() { return read(); }; }",
+        "export function outer() { let read = () => arguments[0]; return function() { return read(); }; }",
+        "export function outer() { let read = () => new.target; return function() { return read(); }; }",
+        "export class C extends B { m() { let read = () => super.x; return function() { return read(); }; } }",
+        "const read = () => eval('value'); export function run() { return read(); }",
+        "const read = async () => value; export function run() { return read(); }",
+        "const read = (x = next()) => x; export function run() { return read(); }",
+    ] {
+        test_same_smallest(source);
+    }
+}
+
+#[test]
 fn nested_direct_calls_with_control_flow() {
     test_smallest(
         "function _classCallCheck(instance, Constructor) {
@@ -575,16 +653,30 @@ fn nested_call_conflicts_in_one_pass() {
             x ? error(diag) : warn(diag);
         }
         export function run(x, y) { report(x, {start: read(), end: end()}, y) }";
-    let expected = "export function run(x, y) {
-        {
-            let _0 = x, range = {start: read(), end: end()}, _1 = y,
-                diag = make(range.start, range.end, _1);
-            _0 ? error(diag) : warn(diag);
-        }
-    }";
-    test_options_with_iterations(source, expected, 1, &options);
+    test_options_with_iterations(
+        source,
+        "export function run(x, y) {
+            {
+                let range = {start: read(), end: end()}, diag = make(range.start, range.end, y);
+                x ? error(diag) : warn(diag);
+            }
+        }",
+        2,
+        &options,
+    );
     let first_pass = CompressOptions { max_iterations: Some(0), ..options };
-    test_options_once_with_iterations(source, expected, 0, &first_pass);
+    test_options_once_with_iterations(
+        source,
+        "export function run(x, y) {
+            {
+                let _0 = x, range = {start: read(), end: end()}, _1 = y,
+                    diag = make(range.start, range.end, _1);
+                _0 ? error(diag) : warn(diag);
+            }
+        }",
+        0,
+        &first_pass,
+    );
     test_options_once_with_iterations(
         "function report(x, data, y) { data && each(data, y, () => use(x, data)); }
         export function run(x, y) { report(x, read(), y); }",
@@ -624,6 +716,13 @@ fn nested_call_conflicts_in_one_pass() {
 
 #[test]
 fn nested_call_captures() {
+    test_smallest(
+        "export function run(read) { return outer(read); }
+        function outer(x) { return inner(x); }
+        function inner(x) { return read(x); }",
+        "export function run(read) { return inner(read); }
+        function inner(x) { return read(x); }",
+    );
     test_same_smallest(
         "export function outer(value) {
             function get() { return value(); }
@@ -698,12 +797,12 @@ fn nested_call_boundaries() {
     test_same_smallest(
         "function f() { return g(); } export const run = () => () => () => () => () => f();",
     );
-    let large = format!(
-        "function f() {{ return {}x{}; }} export const run = () => f();",
-        "g(".repeat(16),
-        ")".repeat(16)
+    let expr = format!("{}x{}", "g(".repeat(16), ")".repeat(16));
+    test_smallest(
+        &format!("function f() {{ return {expr}; }} export const run = y => f();"),
+        &format!("export const run = y => {expr};"),
     );
-    test_same_smallest(&large);
+    test_same_smallest(&format!("function f() {{ return {expr}; }} export const run = x => f();"));
     test_same_options_source_type(
         "function f() { return arguments.callee; } exports.run = () => f();",
         SourceType::cjs(),
@@ -717,15 +816,51 @@ fn nested_call_boundaries() {
 }
 
 #[test]
-fn same_scope_positions_and_scoping() {
-    // Class positions are not entered in same-scope mode.
+fn class_body_direct_calls() {
+    test_smallest(
+        "function f() { return g(); } export class A { method() { return f(); } }",
+        "export class A { method() { return g(); } }",
+    );
+    test_smallest(
+        "function f() { return g(); } export default class { x = f(); }",
+        "export default class { x = g(); }",
+    );
+    test_smallest(
+        "function f() { return g(); } export class A { static { console.log(f()); } }",
+        "export class A { static { console.log(g()); } }",
+    );
+    test_smallest(
+        "function f() { return g(); } export class A { [f()]() {} }",
+        "export class A { [g()]() {} }",
+    );
+    test_smallest(
+        "var f = function() { return g(); }; export class A { static x = f(); }",
+        "export class A { static x = g(); }",
+    );
+    test_same_smallest("export class A { static x = f(); } var f = function() { return g(); };");
+    test_same_smallest("async function f() { return g(); } export class A { x = f(); }");
+    test_same_smallest("function f() { return g(); } export class A { method(g) { return f(); } }");
+    test_same_smallest(
+        "function f() { return g(); } export const A = class g { x = f(); y = g; };",
+    );
+    test_same_smallest(
+        "function f() { return g(); } export class A { static { var g = get(); use(g, f()); } }",
+    );
+    test_same_smallest(
+        "export class A { #x; run() { function f(o) { return o.#x; } return class { #x; read(o) { return [o.#x, f(o)]; } }; } }",
+    );
+    test_same_options_source_type(
+        "exports.outer = function() { function f() { return this; } return class { x = f(); }; };",
+        SourceType::cjs(),
+        &CompressOptions::smallest(),
+    );
     test_same_smallest("function f() { return g(); } export class A extends f {}");
     test_same_smallest("function f() { return g(); } export class A { static x = f; }");
-    test_same_smallest(
-        "function f() { return g(); } export class A { static { console.log(f()); } }",
-    );
-    test_same_smallest("function f() { return g(); } export class A { [f()]() {} }");
+    test_same_smallest("function f() { return g(); } export class A { x = f; }");
+}
 
+#[test]
+fn same_scope_positions_and_scoping() {
     // Statement heads: switch discriminant and with object are same-scope; loops and finally stay.
     test_smallest(
         "function f() { return g(); } switch (f()) { case 1: h(); break; case 2: k(); }",
@@ -814,4 +949,27 @@ fn many_candidates_map_lookup_and_partial_placement() {
          console.log(g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
          export default f8;",
     );
+}
+
+#[test]
+fn no_inline_annotation() {
+    test_same_smallest("function f() { return work() } use(/* @__NOINLINE__ */ f())");
+    test_same_smallest("let f = () => work(); use(/* #__NOINLINE__ */ f())");
+    test_smallest(
+        "function f() { return 42 } use(/* @__NOINLINE__ */ ((f())))",
+        "function f() { return 42 } use(/* @__NOINLINE__ */ f())",
+    );
+    test_smallest(
+        "function f() { return work() } use(/* @__NOINLINE__ */ (f?.()))",
+        "function f() { return work() } use(/* @__NOINLINE__ */ f?.())",
+    );
+    test_smallest(
+        "function get() { return g } use(/* @__NOINLINE__ */ (get())?.())",
+        "use(/* @__NOINLINE__ */ g?.())",
+    );
+    test_smallest(
+        "function f(x) { return x } function g() { return 1 } use(/*#__NOINLINE__*/ f(g()))",
+        "function f(x) { return x } use(/*#__NOINLINE__*/ f(1))",
+    );
+    test_same_smallest("function f() { work() } // @__NOINLINE__\nf()");
 }

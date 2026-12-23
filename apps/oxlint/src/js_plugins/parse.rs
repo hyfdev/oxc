@@ -59,7 +59,8 @@ pub fn create_buffer(env: &Env) -> napi::Result<Unknown<'_>> {
 ///
 /// # Panics
 ///
-/// Panics if `offset` is after `ACTIVE_SIZE`, or if committing memory fails.
+/// Panics if `offset` is after `ACTIVE_SIZE`, or is in the region at the start of the buffer
+/// which the allocator never uses, or if committing memory fails.
 #[napi]
 pub unsafe fn commit_buffer(
     #[napi(ts_arg_type = "ArrayBuffer")] buffer: RawTransferBuffer,
@@ -89,6 +90,8 @@ pub unsafe fn commit_buffer(
 ///   On Linux and Windows, that may require calling `commitBuffer` first.
 /// * Source text is written into the buffer.
 /// * Start of source text is at `source_start` bytes from the start of the buffer.
+/// * `source_start` is a multiple of `SOURCE_ALIGNMENT`.
+/// * `source_start` is not before `MIN_CHUNK_START_OFFSET`.
 /// * Source text's UTF-8 byte length is `source_len`.
 /// * This section of bytes in the buffer comprises a valid UTF-8 string.
 /// * The `SOURCE_PADDING` bytes after the source text are within the active region of the buffer
@@ -99,7 +102,8 @@ pub unsafe fn commit_buffer(
 ///
 /// # Panics
 ///
-/// Panics if source text is too long, or AST takes more memory than is available in the buffer.
+/// Panics if source text is too long, `source_start` is not a multiple of `SOURCE_ALIGNMENT`
+/// is before `MIN_CHUNK_START_OFFSET`, or AST takes more memory than is available in the buffer.
 #[napi]
 #[allow(clippy::needless_pass_by_value, clippy::allow_attributes)]
 pub unsafe fn parse_raw_sync(
@@ -137,6 +141,8 @@ pub unsafe fn parse_raw_sync(
 /// * No references to data in the buffer exist.
 /// * Source text is written into the buffer.
 /// * Start of source text is at `source_start` bytes from the start of the buffer.
+/// * `source_start` is a multiple of `SOURCE_ALIGNMENT`.
+/// * `source_start` is not before `MIN_CHUNK_START_OFFSET`.
 /// * End of source text is not after `ACTIVE_SIZE` bytes from the start of the buffer.
 /// * Source text's UTF-8 byte length is `source_len`.
 /// * This section of bytes in the buffer comprises a valid UTF-8 string.
